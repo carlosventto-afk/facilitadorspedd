@@ -10,6 +10,7 @@ from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
 revision: str = "0008"
 down_revision: Union[str, None] = "0007"
@@ -18,6 +19,16 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # Reaproveita o tipo enum "tipoantecipacao" já criado pela migration 0001
+    # (coluna anticipation_records.tipo_antecipacao). create_type=False só é
+    # respeitado de forma confiável usando a classe ENUM específica do
+    # dialeto Postgres — sa.Enum genérico com create_type=False não propaga
+    # essa flag pro dialect_impl e tenta recriar o tipo (DuplicateObjectError
+    # em Postgres real; passava despercebido em testes com SQLite, que não
+    # tem enum nativo e nunca aciona esse caminho).
+    tipo_enum = postgresql.ENUM(
+        "NORMAL", "ESPECIAL", "CESTA_BASICA", name="tipoantecipacao", create_type=False
+    )
     op.create_table(
         "job_excel_inputs",
         sa.Column("id", sa.String(36), primary_key=True),
@@ -27,10 +38,7 @@ def upgrade() -> None:
         ),
         sa.Column("s3_key", sa.String(500), nullable=False),
         sa.Column("original_filename", sa.String(255)),
-        # Reaproveita o tipo enum "tipoantecipacao" já criado pela migration
-        # 0001 (coluna anticipation_records.tipo_antecipacao) — create_type=False
-        # evita tentar recriar o mesmo tipo no Postgres.
-        sa.Column("tipo", sa.Enum("NORMAL", "ESPECIAL", "CESTA_BASICA", name="tipoantecipacao", create_type=False)),
+        sa.Column("tipo", tipo_enum),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
     op.create_index("ix_job_excel_inputs_job_id", "job_excel_inputs", ["job_id"])

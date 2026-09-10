@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useDropzone } from "react-dropzone";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { Modal } from "@/components/ui/Modal";
 import type { Company, JobLogEntry, ProcessingJob } from "@/types";
 import {
   CheckCircle2,
@@ -13,23 +14,39 @@ import {
   FileText,
   Loader2,
   Upload,
+  X,
   XCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 type Step = "form" | "processing" | "done" | "error";
 
+type DuplicateChoice = "replace" | "keep_both" | "cancel";
+
+type ConflictInfo = {
+  tipo: string;
+  existingFilename: string;
+};
+
+const TIPO_LABELS: Record<string, string> = {
+  NORMAL: "Normal (1146)",
+  ESPECIAL: "Especial (1173)",
+  CESTA_BASICA: "Cesta Básica (1152)",
+};
+
 export default function ProcessarPage() {
   const [companies, setCompanies] = useState<Company[]>([]);
   const [selectedCompany, setSelectedCompany] = useState("");
   const [competencia, setCompetencia] = useState(""); // "YYYY-MM"
   const [spedFile, setSpedFile] = useState<File | null>(null);
-  const [excelFile, setExcelFile] = useState<File | null>(null);
+  const [excelFiles, setExcelFiles] = useState<File[]>([]);
   const [step, setStep] = useState<Step>("form");
   const [job, setJob] = useState<ProcessingJob | null>(null);
   const [polling, setPolling] = useState(false);
   const [jobLogs, setJobLogs] = useState<JobLogEntry[]>([]);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [conflict, setConflict] = useState<ConflictInfo | null>(null);
+  const conflictResolverRef = useRef<((choice: DuplicateChoice) => void) | null>(null);
 
   useEffect(() => {
     api.get("/firms/me/companies").then((r) => setCompanies(r.data));
@@ -81,14 +98,24 @@ export default function ProcessarPage() {
     setSpedFile(f);
   }, []);
 
+  // Anexa planilhas à lista local — várias podem coexistir (uma por tipo de
+  // antecipação: NORMAL/1146, ESPECIAL/1173, CESTA_BASICA/1152). O tipo só é
+  // conhecido depois do upload (o backend lê o título da planilha), então
+  // aqui só valida extensão e evita nome repetido na lista.
   const onDropExcel = useCallback((files: File[]) => {
-    const f = files[0];
-    if (!f) return;
-    if (!f.name.match(/\.(xlsx|xls)$/)) {
+    const valid = files.filter((f) => f.name.match(/\.(xlsx|xls)$/));
+    if (valid.length < files.length) {
       toast.error("A planilha deve ser .xlsx ou .xls");
-      return;
     }
-    setExcelFile(f);
+    if (valid.length === 0) return;
+    setExcelFiles((prev) => {
+      const existingNames = new Set(prev.map((f) => f.name));
+      return [...prev, ...valid.filter((f) => !existingNames.has(f.name))];
+    });
+  }, []);
+
+  const removeExcelFile = useCallback((name: string) => {
+    setExcelFiles((prev) => prev.filter((f) => f.name !== name));
   }, []);
 
   const { getRootProps: spedProps, getInputProps: spedInput, isDragActive: spedDrag } = useDropzone({
@@ -103,10 +130,53 @@ export default function ProcessarPage() {
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
       "application/vnd.ms-excel": [".xls"],
     },
-    maxFiles: 1,
+    multiple: true,
   });
 
-  const canSubmit = selectedCompany && competencia && spedFile && excelFile;
+  const canSubmit = selectedCompany && competencia && spedFile && excelFiles.length > 0;
+
+  // Abre o diálogo de conflito e suspende o fluxo de upload até o usuário
+  // escolher — a Promise só resolve quando resolveConflict() é chamado a
+  // partir de um clique no diálogo (ver JSX no fim do componente).
+  const askConflict = (info: ConflictInfo): Promise<DuplicateChoice> => {
+    return new Promise((resolve) => {
+      conflictResolverRef.current = resolve;
+      setConflict(info);
+    });
+  };
+
+  const resolveConflict = (choice: DuplicateChoice) => {
+    setConflict(null);
+    conflictResolverRef.current?.(choice);
+    conflictResolverRef.current = null;
+  };
+
+  // Envia uma planilha; se o backend acusar tipo duplicado (409), pergunta
+  // ao usuário o que fazer e reenvia com on_duplicate conforme a escolha.
+  // "cancel" desiste desse arquivo sem lançar erro (próximo arquivo segue).
+  const uploadExcelFile = async (jobId: string, file: File) => {
+    let onDuplicate: "replace" | "keep_both" | undefined;
+    for (;;) {
+      const form = new FormData();
+      form.append("file", file);
+      const url = `/jobs/${jobId}/upload/excel${onDuplicate ? `?on_duplicate=${onDuplicate}` : ""}`;
+      try {
+        await api.post(url, form, { headers: { "Content-Type": "multipart/form-data" } });
+        return;
+      } catch (err: unknown) {
+        const response = (err as { response?: { status?: number; data?: { detail?: unknown } } })
+          ?.response;
+        if (response?.status !== 409) throw err;
+        const detail = response.data?.detail as { tipo?: string; existing_filename?: string } | undefined;
+        const choice = await askConflict({
+          tipo: detail?.tipo ?? "?",
+          existingFilename: detail?.existing_filename ?? "planilha existente",
+        });
+        if (choice === "cancel") return;
+        onDuplicate = choice;
+      }
+    }
+  };
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
@@ -133,12 +203,11 @@ export default function ProcessarPage() {
         headers: { "Content-Type": "multipart/form-data" },
       });
 
-      // 3. Upload Excel
-      const xlForm = new FormData();
-      xlForm.append("file", excelFile!);
-      await api.post(`/jobs/${newJob.id}/upload/excel`, xlForm, {
-        headers: { "Content-Type": "multipart/form-data" },
-      });
+      // 3. Upload das planilhas (uma chamada por arquivo, em sequência —
+      // conflitos de tipo duplicado pausam aqui até o usuário decidir)
+      for (const f of excelFiles) {
+        await uploadExcelFile(newJob.id, f);
+      }
 
       // 4. Start processing
       await api.post(`/jobs/${newJob.id}/process`);
@@ -146,9 +215,8 @@ export default function ProcessarPage() {
       setStep("processing");
       setPolling(true);
     } catch (err: unknown) {
-      const msg =
-        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
-        "Erro ao iniciar processamento";
+      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      const msg = typeof detail === "string" ? detail : "Erro ao iniciar processamento";
       toast.error(msg);
     }
   };
@@ -230,15 +298,45 @@ export default function ProcessarPage() {
               icon="📄"
             />
 
-            <DropZone
-              rootProps={xlProps()}
-              inputProps={xlInput()}
-              isDragActive={xlDrag}
-              file={excelFile}
-              label="Planilha de Antecipações SEFA-PA"
-              hint=".xlsx ou .xls baixado do portal SEFA-PA"
-              icon="📊"
-            />
+            <div
+              {...xlProps()}
+              className={cn(
+                "border-2 border-dashed rounded-lg p-6 text-center cursor-pointer transition-colors",
+                xlDrag
+                  ? "border-blue-500 bg-blue-50"
+                  : excelFiles.length > 0
+                  ? "border-green-400 bg-green-50"
+                  : "border-gray-300 hover:border-blue-400 hover:bg-gray-50"
+              )}
+            >
+              <input {...xlInput()} />
+              <div className="text-3xl mb-2">📊</div>
+              <p className="font-medium text-sm text-gray-700">Planilha(s) de Antecipações SEFA-PA</p>
+              <p className="text-xs text-gray-400 mt-1">
+                .xlsx ou .xls baixado do portal SEFA-PA — uma por tipo (Normal/Especial/Cesta
+                Básica), clique ou arraste aqui
+              </p>
+            </div>
+
+            {excelFiles.length > 0 && (
+              <ul className="space-y-1.5">
+                {excelFiles.map((f) => (
+                  <li
+                    key={f.name}
+                    className="flex items-center justify-between gap-2 bg-green-50 border border-green-200 rounded-lg px-3 py-2 text-sm"
+                  >
+                    <span className="text-green-700 font-medium truncate">{f.name}</span>
+                    <button
+                      onClick={() => removeExcelFile(f.name)}
+                      className="text-gray-400 hover:text-red-600 transition-colors shrink-0"
+                      aria-label={`Remover ${f.name}`}
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {/* Checklist */}
@@ -246,7 +344,14 @@ export default function ProcessarPage() {
             <CheckItem ok={!!selectedCompany} label={`Empresa: ${companies.find(c => c.id === selectedCompany)?.name ?? "—"}`} />
             <CheckItem ok={!!competencia} label={`Competência: ${competencia || "—"}`} />
             <CheckItem ok={!!spedFile} label={`SPED: ${spedFile?.name ?? "—"}`} />
-            <CheckItem ok={!!excelFile} label={`Planilha: ${excelFile?.name ?? "—"}`} />
+            <CheckItem
+              ok={excelFiles.length > 0}
+              label={
+                excelFiles.length > 0
+                  ? `Planilha(s): ${excelFiles.map((f) => f.name).join(", ")}`
+                  : "Planilha(s): —"
+              }
+            />
           </div>
 
           <button
@@ -353,6 +458,45 @@ export default function ProcessarPage() {
           </button>
         </div>
       )}
+
+      <Modal
+        open={!!conflict}
+        onClose={() => resolveConflict("cancel")}
+        title="Planilha duplicada"
+      >
+        {conflict && (
+          <div className="space-y-4">
+            <p className="text-sm text-gray-600">
+              Já existe uma planilha do tipo{" "}
+              <span className="font-semibold text-gray-800">
+                {TIPO_LABELS[conflict.tipo] ?? conflict.tipo}
+              </span>{" "}
+              anexada (<span className="font-medium">{conflict.existingFilename}</span>). O que
+              deseja fazer com a nova?
+            </p>
+            <div className="flex flex-col gap-2">
+              <button
+                onClick={() => resolveConflict("replace")}
+                className="w-full bg-blue-600 hover:bg-blue-700 text-white font-medium py-2.5 px-4 rounded-lg text-sm transition"
+              >
+                Substituir a anterior
+              </button>
+              <button
+                onClick={() => resolveConflict("keep_both")}
+                className="w-full bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium py-2.5 px-4 rounded-lg text-sm transition"
+              >
+                Manter as duas (valores somados)
+              </button>
+              <button
+                onClick={() => resolveConflict("cancel")}
+                className="w-full text-gray-500 hover:text-gray-700 font-medium py-2 px-4 rounded-lg text-sm transition"
+              >
+                Cancelar este arquivo
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

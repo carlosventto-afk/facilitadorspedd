@@ -17,12 +17,17 @@ from app.db.models import (
     AccountingFirm,
     Company,
     CreditStatus,
+    JobExcelInput,
     OperatorCompanyLink,
     PendingAntecipacaoCredit,
     User,
     UserRole,
 )
-from tests._helpers import write_minimal_sefa_excel, write_minimal_sped
+from tests._helpers import (
+    write_minimal_sefa_excel,
+    write_minimal_sped,
+    write_minimal_sped_multi,
+)
 
 from .conftest import auth_headers
 
@@ -282,11 +287,10 @@ async def test_reprocessamento_apos_credito_reivindicado_nao_sobrescreve(
     # dado de entrada corrigido) e reprocessa o MESMO job_id diretamente —
     # é assim que um retry automático do Celery reprocessaria.
     async with session_factory() as db:
-        from app.db.models import ProcessingJob
-        job1 = (
-            await db.execute(select(ProcessingJob).where(ProcessingJob.id == job1_id))
+        excel_input = (
+            await db.execute(select(JobExcelInput).where(JobExcelInput.job_id == job1_id))
         ).scalar_one()
-        excel_key = job1.excel_input_s3_key
+        excel_key = excel_input.s3_key
 
     excel_path = storage.local_path_for(excel_key)
     new_excel = write_minimal_sefa_excel(
@@ -476,6 +480,229 @@ async def test_dois_disparos_seguidos_o_segundo_falha(
 
     assert r1.status_code == 202
     assert r2.status_code == 400
+
+
+# ── Múltiplas planilhas (tipos de antecipação) por job ───────────────────────
+
+async def test_upload_duas_planilhas_tipos_diferentes_processa_as_duas(
+    client: AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    gestor_user: User,
+    company: Company,
+    tmp_path: Path,
+) -> None:
+    """Um job aceita mais de uma planilha (uma por tipo de antecipação) — as
+    antecipações de todas são casadas contra o mesmo SPED."""
+    from app.workers.tasks import run_sped_processing
+
+    headers = auth_headers(gestor_user)
+    job_id = await _create_job(client, company, headers)
+
+    sped_path = write_minimal_sped_multi(
+        tmp_path, cnpj=company.cnpj,
+        notas=[(CHAVE_A, "1234", "1"), (CHAVE_B, "5678", "1")],
+    )
+    with sped_path.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/sped",
+            files={"file": ("sped.txt", f, "text/plain")},
+            headers=headers,
+        )
+    assert r.status_code == 204, r.text
+
+    excel_especial = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_A, cnpj=company.cnpj, serie_nota="1/1234",
+        icms_a_pagar=500.00, titulo="Receita: 1173 - Antecipado Especial",
+        filename="especial.xlsx",
+    )
+    with excel_especial.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/excel",
+            files={"file": ("especial.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+    assert r.status_code == 204, r.text
+
+    excel_normal = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_B, cnpj=company.cnpj, serie_nota="1/5678",
+        icms_a_pagar=100.00, titulo="Receita: 1146 - Antecipado Normal",
+        filename="normal.xlsx",
+    )
+    with excel_normal.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/excel",
+            files={"file": ("normal.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+    assert r.status_code == 204, r.text
+
+    result = await run_sped_processing(job_id, session_factory=session_factory)
+    assert result["status"] == "completed"
+
+    r = await client.get(f"/jobs/{job_id}", headers=headers)
+    data = r.json()
+    assert data["anticipations_matched"] == 2
+    assert data["anticipations_total"] == 2
+
+
+async def test_upload_planilha_tipo_duplicado_retorna_409_com_detalhes(
+    client: AsyncClient, gestor_user: User, company: Company, tmp_path: Path,
+) -> None:
+    """2ª planilha do MESMO tipo (mesmo COD_REC) sem indicar o que fazer ->
+    409, sem sobrescrever nem somar silenciosamente."""
+    headers = auth_headers(gestor_user)
+    job_id = await _create_job(client, company, headers)
+
+    excel1 = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_A, cnpj=company.cnpj,
+        titulo="Receita: 1173 - Antecipado Especial", filename="primeira.xlsx",
+    )
+    with excel1.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/excel",
+            files={"file": ("primeira.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+    assert r.status_code == 204, r.text
+
+    excel2 = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_B, cnpj=company.cnpj,
+        titulo="Receita: 1173 - Antecipado Especial", filename="segunda.xlsx",
+    )
+    with excel2.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/excel",
+            files={"file": ("segunda.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+    assert r.status_code == 409, r.text
+    detail = r.json()["detail"]
+    assert detail["tipo"] == "ESPECIAL"
+    assert detail["existing_filename"] == "primeira.xlsx"
+
+
+async def test_upload_planilha_duplicada_on_duplicate_replace_troca_a_anterior(
+    client: AsyncClient,
+    db: AsyncSession,
+    gestor_user: User,
+    company: Company,
+    tmp_path: Path,
+) -> None:
+    headers = auth_headers(gestor_user)
+    job_id = await _create_job(client, company, headers)
+
+    excel1 = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_A, cnpj=company.cnpj,
+        titulo="Receita: 1173 - Antecipado Especial", filename="primeira.xlsx",
+    )
+    with excel1.open("rb") as f:
+        await client.post(
+            f"/jobs/{job_id}/upload/excel",
+            files={"file": ("primeira.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+
+    excel2 = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_B, cnpj=company.cnpj,
+        titulo="Receita: 1173 - Antecipado Especial", filename="segunda.xlsx",
+    )
+    with excel2.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/excel?on_duplicate=replace",
+            files={"file": ("segunda.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+    assert r.status_code == 204, r.text
+
+    result = await db.execute(select(JobExcelInput).where(JobExcelInput.job_id == job_id))
+    rows = result.scalars().all()
+    assert len(rows) == 1
+    assert rows[0].original_filename == "segunda.xlsx"
+
+
+async def test_upload_planilha_duplicada_on_duplicate_keep_both_mantem_as_duas(
+    client: AsyncClient,
+    db: AsyncSession,
+    gestor_user: User,
+    company: Company,
+    tmp_path: Path,
+) -> None:
+    headers = auth_headers(gestor_user)
+    job_id = await _create_job(client, company, headers)
+
+    excel1 = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_A, cnpj=company.cnpj,
+        titulo="Receita: 1173 - Antecipado Especial", filename="primeira.xlsx",
+    )
+    with excel1.open("rb") as f:
+        await client.post(
+            f"/jobs/{job_id}/upload/excel",
+            files={"file": ("primeira.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+
+    excel2 = write_minimal_sefa_excel(
+        tmp_path, chave_nfe=CHAVE_B, cnpj=company.cnpj,
+        titulo="Receita: 1173 - Antecipado Especial", filename="segunda.xlsx",
+    )
+    with excel2.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/excel?on_duplicate=keep_both",
+            files={"file": ("segunda.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+    assert r.status_code == 204, r.text
+
+    result = await db.execute(select(JobExcelInput).where(JobExcelInput.job_id == job_id))
+    rows = result.scalars().all()
+    assert len(rows) == 2
+
+
+async def test_upload_excel_malformado_retorna_400_sem_persistir(
+    client: AsyncClient,
+    db: AsyncSession,
+    gestor_user: User,
+    company: Company,
+    tmp_path: Path,
+) -> None:
+    """Planilha ilegível/sem título reconhecido falha já no upload (não só no
+    processamento depois) — e não deixa lixo em job_excel_inputs."""
+    headers = auth_headers(gestor_user)
+    job_id = await _create_job(client, company, headers)
+
+    bad_file = tmp_path / "vazio.xlsx"
+    import openpyxl
+    openpyxl.Workbook().save(str(bad_file))
+
+    with bad_file.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/excel",
+            files={"file": ("vazio.xlsx", f, "application/octet-stream")},
+            headers=headers,
+        )
+    assert r.status_code == 400, r.text
+
+    result = await db.execute(select(JobExcelInput).where(JobExcelInput.job_id == job_id))
+    assert result.scalars().all() == []
+
+
+async def test_process_sem_planilha_excel_retorna_400(
+    client: AsyncClient, gestor_user: User, company: Company, tmp_path: Path,
+) -> None:
+    headers = auth_headers(gestor_user)
+    job_id = await _create_job(client, company, headers)
+
+    sped_path = write_minimal_sped(tmp_path, chave_nfe=CHAVE_A, cnpj=company.cnpj)
+    with sped_path.open("rb") as f:
+        r = await client.post(
+            f"/jobs/{job_id}/upload/sped",
+            files={"file": ("sped.txt", f, "text/plain")},
+            headers=headers,
+        )
+    assert r.status_code == 204
+
+    r = await client.post(f"/jobs/{job_id}/process", headers=headers)
+    assert r.status_code == 400
 
 
 # ── Erros ────────────────────────────────────────────────────────────────────

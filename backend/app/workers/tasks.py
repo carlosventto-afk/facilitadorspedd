@@ -55,6 +55,7 @@ async def run_sped_processing(
     from app.db.models import (
         AnticipationRecord,
         CreditStatus,
+        JobExcelInput,
         JobLog,
         JobStatus,
         LogLevel,
@@ -84,12 +85,19 @@ async def run_sped_processing(
             await db.commit()
 
             try:
-                if not job.sped_input_s3_key or not job.excel_input_s3_key:
+                excel_inputs_result = await db.execute(
+                    select(JobExcelInput)
+                    .where(JobExcelInput.job_id == job_id)
+                    .order_by(JobExcelInput.created_at)
+                )
+                excel_inputs = list(excel_inputs_result.scalars().all())
+
+                if not job.sped_input_s3_key or not excel_inputs:
                     raise SpedProcessingError("Arquivo SPED ou planilha Excel não enviados")
 
                 try:
                     sped_path = await storage.ensure_local(job.sped_input_s3_key)
-                    excel_path = await storage.ensure_local(job.excel_input_s3_key)
+                    excel_paths = [await storage.ensure_local(ei.s3_key) for ei in excel_inputs]
                 except FileNotFoundError as exc:
                     raise SpedProcessingError(f"Arquivo não encontrado no storage: {exc}") from exc
                 except Exception as exc:
@@ -116,7 +124,9 @@ async def run_sped_processing(
                 await db.commit()
 
                 try:
-                    anticipations = parse_sefa_excel(excel_path)
+                    anticipations = [
+                        ant for excel_path in excel_paths for ant in parse_sefa_excel(excel_path)
+                    ]
                 except Exception as exc:
                     raise SpedProcessingError(f"Falha ao ler a planilha SEFA-PA: {exc}") from exc
 

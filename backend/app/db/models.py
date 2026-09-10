@@ -250,7 +250,6 @@ class ProcessingJob(Base, TimestampMixin):
 
     # S3 keys
     sped_input_s3_key: Mapped[str | None] = mapped_column(String(500))
-    excel_input_s3_key: Mapped[str | None] = mapped_column(String(500))
     sped_output_s3_key: Mapped[str | None] = mapped_column(String(500))
 
     # Processing stats
@@ -270,6 +269,35 @@ class ProcessingJob(Base, TimestampMixin):
     anticipation_records: Mapped[list["AnticipationRecord"]] = relationship(
         back_populates="job", cascade="all, delete-orphan"
     )
+    excel_inputs: Mapped[list["JobExcelInput"]] = relationship(
+        back_populates="job", cascade="all, delete-orphan", order_by="JobExcelInput.created_at"
+    )
+
+
+# ─── Job Excel Input ──────────────────────────────────────────────────────────
+
+class JobExcelInput(Base):
+    """Uma planilha de antecipação SEFA-PA anexada ao job — um job pode ter
+    várias (uma por tipo: NORMAL/1146, ESPECIAL/1173, CESTA_BASICA/1152).
+
+    `tipo` é detectado a partir do título da planilha no momento do upload
+    (ver app/api/v1/routes/jobs.py) e usado só para bloquear duplicidade de
+    tipo no mesmo job — o worker sempre reextrai o tipo de cada arquivo via
+    parse_sefa_excel, não confia neste valor cacheado."""
+    __tablename__ = "job_excel_inputs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("processing_jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    s3_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    original_filename: Mapped[str | None] = mapped_column(String(255))
+    tipo: Mapped[TipoAntecipacao | None] = mapped_column(Enum(TipoAntecipacao))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    job: Mapped["ProcessingJob"] = relationship(back_populates="excel_inputs")
 
 
 # ─── Job Log ──────────────────────────────────────────────────────────────────

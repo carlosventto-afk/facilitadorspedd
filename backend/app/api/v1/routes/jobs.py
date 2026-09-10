@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.schemas.jobs import DownloadUrlResponse, JobCreate, JobRead
@@ -15,13 +15,16 @@ from app.core.config import settings
 from app.core.deps import AnyAuthUser
 from app.core.security import create_download_token, decode_token
 from app.core.storage import StorageQuotaExceededError
+from app.db.base import new_uuid
 from app.db.models import (
     Company,
+    JobExcelInput,
     JobLog,
     JobStatus,
     LogLevel,
     OperatorCompanyLink,
     ProcessingJob,
+    TipoAntecipacao,
     User,
     UserRole,
 )
@@ -135,14 +138,7 @@ async def get_job(
 
 # ─── File Uploads ─────────────────────────────────────────────────────────────
 
-async def _upload_file(
-    job: ProcessingJob,
-    file: UploadFile,
-    file_type: str,  # "sped" or "excel"
-    db: AsyncSession,
-) -> None:
-    """Valida a extensão e grava o arquivo em disco (storage local — ver
-    app/core/storage.py) em streaming, sem materializar tudo em memória."""
+def _validate_extension(file: UploadFile, file_type: str) -> str:
     ext = Path(file.filename or "").suffix.lower()
     if ext not in _ALLOWED_EXTENSIONS[file_type]:
         allowed = ", ".join(sorted(_ALLOWED_EXTENSIONS[file_type]))
@@ -150,13 +146,15 @@ async def _upload_file(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Extensão inválida para arquivo {file_type}. Permitido: {allowed}",
         )
+    return ext
 
-    # Chave determinística (não usa o nome original) — evita arquivo órfão em
-    # disco se o usuário reenviar com um nome diferente antes de processar.
-    key = f"jobs/{job.id}/{file_type}_input{ext}"
+
+async def _save_to_storage(key: str, file: UploadFile, file_type: str, job_id: str) -> int:
+    """Grava o arquivo em disco/S3 em streaming (ver app/core/storage.py).
+    Devolve o total de bytes gravados."""
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     try:
-        total_bytes = await storage.save_upload(key, file, max_bytes)
+        return await storage.save_upload(key, file, max_bytes)
     except StorageQuotaExceededError:
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
@@ -170,23 +168,11 @@ async def _upload_file(
         # navegador reporta como bloqueio de CORS (mascarando o erro real).
         # Converter para HTTPException aqui resolve os dois problemas: expõe
         # o motivo real e mantém os headers de CORS na resposta de erro.
-        logger.exception("Falha ao salvar arquivo %s do job %s", file_type, job.id)
+        logger.exception("Falha ao salvar arquivo %s do job %s", file_type, job_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Falha ao salvar arquivo {file_type}: {exc}",
         )
-
-    if file_type == "sped":
-        job.sped_input_s3_key = key
-    else:
-        job.excel_input_s3_key = key
-
-    db.add(JobLog(
-        job_id=job.id,
-        level=LogLevel.INFO,
-        message=f"Arquivo {file_type} recebido: {file.filename} ({total_bytes // 1024} KB)",
-    ))
-    await db.commit()
 
 
 @router.post("/jobs/{job_id}/upload/sped", status_code=status.HTTP_204_NO_CONTENT)
@@ -201,7 +187,18 @@ async def upload_sped(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Job não está em estado PENDING"
         )
-    await _upload_file(job, file, "sped", db)
+    ext = _validate_extension(file, "sped")
+    # Chave determinística (não usa o nome original) — evita arquivo órfão em
+    # disco se o usuário reenviar com um nome diferente antes de processar.
+    key = f"jobs/{job.id}/sped_input{ext}"
+    total_bytes = await _save_to_storage(key, file, "sped", job.id)
+
+    job.sped_input_s3_key = key
+    db.add(JobLog(
+        job_id=job.id, level=LogLevel.INFO,
+        message=f"Arquivo sped recebido: {file.filename} ({total_bytes // 1024} KB)",
+    ))
+    await db.commit()
 
 
 @router.post("/jobs/{job_id}/upload/excel", status_code=status.HTTP_204_NO_CONTENT)
@@ -210,13 +207,82 @@ async def upload_excel(
     current_user: AnyAuthUser,
     db: Annotated[AsyncSession, Depends(get_db)],
     file: UploadFile = File(...),
+    on_duplicate: str | None = None,
 ) -> None:
+    """
+    Um job aceita várias planilhas — uma por tipo de antecipação SEFA-PA
+    (NORMAL/1146, ESPECIAL/1173, CESTA_BASICA/1152). Cada chamada envia UMA
+    planilha; o tipo é detectado do próprio conteúdo (título da linha 0).
+
+    Se já existe no job uma planilha do mesmo tipo, a chamada falha com 409
+    a menos que `on_duplicate` diga o que fazer:
+      - "replace": descarta a planilha anterior desse tipo e grava a nova.
+      - "keep_both": mantém as duas (antecipações somadas no processamento).
+    """
+    if on_duplicate not in (None, "replace", "keep_both"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="on_duplicate inválido. Use 'replace' ou 'keep_both'.",
+        )
+
     job = await _get_job_for_user(job_id, current_user, db)
     if job.status != JobStatus.PENDING:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Job não está em estado PENDING"
         )
-    await _upload_file(job, file, "excel", db)
+    ext = _validate_extension(file, "excel")
+
+    # Chave única por upload (não determinística como a do SPED) — o job
+    # pode ter várias planilhas simultâneas.
+    key = f"jobs/{job.id}/excel_input_{new_uuid()}{ext}"
+    total_bytes = await _save_to_storage(key, file, "excel", job.id)
+
+    # Valida e detecta o tipo já no upload (não só quando o job for
+    # processado depois) — falha cedo com uma mensagem clara.
+    from app.excel.sefa_parser import parse_sefa_excel
+
+    try:
+        local_path = await storage.ensure_local(key)
+        anticipations = parse_sefa_excel(local_path)
+    except Exception as exc:
+        await storage.delete(key)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Falha ao ler a planilha SEFA-PA: {exc}",
+        )
+    tipo = TipoAntecipacao(anticipations[0].tipo)
+
+    existing_result = await db.execute(
+        select(JobExcelInput).where(JobExcelInput.job_id == job.id, JobExcelInput.tipo == tipo)
+    )
+    conflict = existing_result.scalar_one_or_none()
+
+    if conflict and on_duplicate is None:
+        await storage.delete(key)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "duplicate_tipo",
+                "tipo": tipo.value,
+                "existing_filename": conflict.original_filename or "planilha existente",
+            },
+        )
+
+    if conflict and on_duplicate == "replace":
+        await storage.delete(conflict.s3_key)
+        await db.delete(conflict)
+
+    db.add(JobExcelInput(
+        job_id=job.id, s3_key=key, original_filename=file.filename, tipo=tipo,
+    ))
+    db.add(JobLog(
+        job_id=job.id, level=LogLevel.INFO,
+        message=(
+            f"Planilha excel recebida: {file.filename} "
+            f"({total_bytes // 1024} KB, tipo {tipo.value})"
+        ),
+    ))
+    await db.commit()
 
 
 # ─── Trigger Processing ───────────────────────────────────────────────────────
@@ -239,7 +305,12 @@ async def trigger_processing(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Arquivo SPED não enviado"
         )
 
-    if not job.excel_input_s3_key:
+    excel_count = (
+        await db.execute(
+            select(func.count()).select_from(JobExcelInput).where(JobExcelInput.job_id == job_id)
+        )
+    ).scalar_one()
+    if excel_count == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Planilha Excel não enviada"
         )

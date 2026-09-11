@@ -223,10 +223,20 @@ export default function ProcessarPage() {
 
   const handleDownload = async () => {
     if (!job) return;
+    // Abre a aba já no clique (síncrono) e só depois navega pra URL real —
+    // window.open() chamado após o await do fetch perde o "user activation"
+    // do clique, e a maioria dos navegadores bloqueia isso como pop-up
+    // silenciosamente (sem lançar erro), deixando o botão parecer travado.
+    const popup = window.open("", "_blank");
     try {
       const r = await api.get(`/jobs/${job.id}/download`);
-      window.open(r.data.url, "_blank");
+      if (popup) {
+        popup.location.href = r.data.url;
+      } else {
+        toast.error("Pop-up bloqueado pelo navegador. Permita pop-ups para este site e tente de novo.");
+      }
     } catch {
+      popup?.close();
       toast.error("Erro ao obter link de download");
     }
   };

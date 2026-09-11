@@ -18,7 +18,10 @@ services:
       - sped_uploads:/app/data
     networks:
       - easypanel-notafiscal
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    # --proxy-headers: sem isso, request.url_for() (usado no link de
+    # download) sempre resolve o esquema como http mesmo atrás do Traefik,
+    # que fala https pra fora — gera link http:// em produção.
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips='*'
 
   celery_worker:
     build:
